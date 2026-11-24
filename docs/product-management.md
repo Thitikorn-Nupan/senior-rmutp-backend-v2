@@ -7,6 +7,11 @@ the storefront.
 
 ## Protected endpoints
 
+- `GET /api/management/categories` lists every fragrance category and its current
+  non-archived perfume count. `POST`, `PUT /:documentId`, and `DELETE /:documentId`
+  create, update, and remove categories. Deletion is rejected server-side while
+  any non-archived perfume is still assigned to that category.
+
 - `GET /api/management/products?page=1&search=...&category=<documentId>&active=true`
   returns 12 draft documents per page, their images/categories/variants, category
   options and pagination. Draft counterparts represent the complete management

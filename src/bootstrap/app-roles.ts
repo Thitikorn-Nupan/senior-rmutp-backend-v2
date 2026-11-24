@@ -45,6 +45,7 @@ export async function configureAppRoles(strapi: Core.Strapi): Promise<void> {
         for (const action of ['me', 'updateMe', 'avatar', 'removeAvatar']) {
             await grant(role.id, `api::customer-profile.customer-profile.${action}`);
         }
+        await grant(role.id, 'api::review.review.create');
         for (const action of ['quote', 'create', 'request', 'order', 'history', 'receipt', 'download']) {
             await grant(role.id, `api::checkout.checkout.${action}`);
         }

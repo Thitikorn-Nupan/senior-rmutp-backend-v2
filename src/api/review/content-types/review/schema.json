@@ -1,0 +1,14 @@
+{
+  "kind": "collectionType",
+  "collectionName": "shop_reviews",
+  "info": {"singularName": "review", "pluralName": "reviews", "displayName": "Product review"},
+  "options": {"draftAndPublish": false},
+  "pluginOptions": {"i18n": {"localized": false}},
+  "attributes": {
+    "message": {"type": "text", "required": true, "minLength": 1, "maxLength": 2000},
+    "authorName": {"type": "string", "required": true, "maxLength": 100},
+    "product": {"type": "relation", "relation": "manyToOne", "target": "api::product.product", "inversedBy": "reviews", "required": true},
+    "author": {"type": "relation", "relation": "manyToOne", "target": "plugin::users-permissions.user", "required": true},
+    "image": {"type": "media", "multiple": false, "allowedTypes": ["images"]}
+  }
+}

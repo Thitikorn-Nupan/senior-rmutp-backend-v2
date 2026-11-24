@@ -71,7 +71,7 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
             const data = record(input);
             const name = text(data.name, 'name', 255);
             const description = text(data.description ?? '', 'description', 20000, false);
-            if (!['male', 'female', 'unisex'].includes(data.gender) || typeof data.isActive !== 'boolean') invalid('Invalid product status or gender');
+            if (typeof data.isActive !== 'boolean') invalid('Invalid product status');
             if (!Array.isArray(data.variants) || !data.variants.length || data.variants.length > 30) invalid('Please provide 1–30 variants');
             if (!Array.isArray(data.images) || data.images.length > 10 || data.images.some((id: unknown) => !Number.isSafeInteger(id) || Number(id) < 1)) invalid('Invalid images');
             const skus = new Set<string>();
@@ -122,12 +122,18 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
                     const duplicate = await variants.findFirst({filters: {sku: {$eqi: variant.sku}, ...(variant.documentId ? {documentId: {$ne: variant.documentId}} : {})}});
                     if (duplicate) invalid(`SKU already exists: ${variant.sku}`);
                 }
-                // The fragrance group is the category. Ignore legacy category payloads
-                // so create/edit cannot save a missing or contradictory relationship.
-                const category = await strapi.documents('api::product-category.product-category').findFirst({
-                    status: 'published', filters: {slug: data.gender, isActive: true},
-                });
+                // Prefer the selected, managed category. The legacy gender value is
+                // retained as a fallback for existing API clients and seed scripts.
+                const category = typeof data.categoryDocumentId === 'string'
+                    ? await strapi.documents('api::product-category.product-category').findOne({
+                        documentId: data.categoryDocumentId, status: 'published', filters: {isActive: true},
+                    })
+                    : await strapi.documents('api::product-category.product-category').findFirst({
+                        status: 'published', filters: {slug: data.gender, isActive: true},
+                    });
                 if (!category) invalid('The selected fragrance category is unavailable. Please contact the shop administrator.');
+                const gender: 'male' | 'female' | 'unisex' = category.slug === 'male' || category.slug === 'female' || category.slug === 'unisex'
+                    ? category.slug : 'unisex';
                 for (const id of data.images) {
                     const image = await strapi.db.query('plugin::upload.file').findOne({where: {id}, select: ['mime']});
                     if (!image?.mime?.startsWith('image/') || image.mime === 'image/svg+xml') invalid('Invalid product image');
@@ -135,7 +141,9 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
                 const productData = {
                     name,
                     description,
-                    gender: data.gender,
+                    // The legacy enum remains for database compatibility. Custom
+                    // fragrance categories are represented by the relationship.
+                    gender,
                     isActive: data.isActive,
                     categories: [category.documentId],
                     images: data.images

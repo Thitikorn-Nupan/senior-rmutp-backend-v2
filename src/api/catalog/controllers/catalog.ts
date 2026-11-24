@@ -51,7 +51,12 @@ export default {
             }),
             documents.count({status: 'published', filters}),
         ]);
-        ctx.body = {data, meta: {pagination: {page, pageSize, total, pageCount: Math.ceil(total / pageSize)}}};
+        const reviewCounts = await Promise.all(data.map(async product => ({
+            documentId: product.documentId,
+            count: await strapi.documents('api::review.review' as any).count({filters: {product: {documentId: product.documentId}}}),
+        })));
+        const counts = new Map(reviewCounts.map(entry => [entry.documentId, entry.count]));
+        ctx.body = {data: data.map(product => ({...product, reviewCount: counts.get(product.documentId) ?? 0})), meta: {pagination: {page, pageSize, total, pageCount: Math.ceil(total / pageSize)}}};
     },
 
     async product(ctx: Context) {
@@ -59,7 +64,8 @@ export default {
             ...productQuery, documentId: ctx.params.documentId, filters: {isActive: true, archivedAt: {$null: true}},
         });
         if (!data) return ctx.notFound('Product not found');
-        ctx.body = {data};
+        const reviewCount = await strapi.documents('api::review.review' as any).count({filters: {product: {documentId: data.documentId}}});
+        ctx.body = {data: {...data, reviewCount}};
     },
 
     async categories(ctx: Context) {
