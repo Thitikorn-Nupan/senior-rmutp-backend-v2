@@ -6,6 +6,7 @@ import {createReadStream} from 'node:fs';
 import {mkdir, readFile, unlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
+import Stripe from 'stripe';
 
 const MAX_SLIP_BYTES = 5 * 1024 * 1024;
 type ItemInput = { variantDocumentId: string; quantity: number };
@@ -85,6 +86,9 @@ function address(value: unknown): AddressInput {
 }
 
 export default ({strapi}: { strapi: Core.Strapi }) => {
+    const stripeKey = strapi.config.get<string>('stripe.secretKey');
+    if (!stripeKey) throw new Error('STRIPE_SECRET_KEY is required');
+    const stripe = new Stripe(stripeKey);
     const orders = strapi.documents('api::order.order');
     const payments = strapi.documents('api::payment.payment');
     const variants = strapi.documents('api::product-variant.product-variant');
@@ -173,7 +177,7 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
 
     async function getOrder(user: number | undefined, documentId: string) {
         const order = await ownedOrder(user, documentId);
-        const payment = order.payments?.find(row => row.method === 'bank_transfer');
+        const payment = order.payments?.find(row => row.method != null && ['bank_transfer', 'stripe'].includes(row.method));
         return {
             documentId: order.documentId,
             orderNumber: order.orderNumber,
@@ -254,6 +258,70 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
         }
     }
 
+    async function completeStripePayment(documentId: string, paymentDocumentId: string, intentId: string, user: number) {
+        return strapi.db.transaction(async ({trx}) => {
+            const lockedOrder = await trx(table('api::order.order')).where({document_id: documentId}).forUpdate().first();
+            if (!lockedOrder) throw new errors.NotFoundError('Order not found');
+            const order = await orders.findOne({
+                documentId,
+                populate: {items: true, payments: true, reservations: {populate: {variant: true}}}
+            });
+            const payment = order?.payments?.find(row => row.documentId === paymentDocumentId && row.method === 'stripe');
+            if (!order || !payment) throw new errors.NotFoundError('Payment not found');
+            if (order.paymentStatus === 'paid' && payment.paymentStatus === 'succeeded') return getOrder(user, documentId);
+            if (order.orderStatus !== 'pending_payment' || order.paymentStatus !== 'unpaid') throw new errors.ValidationError('This order cannot be paid');
+            for (const reservation of order.reservations ?? []) {
+                if (reservation.reservationStatus !== 'active' || !reservation.variant) continue;
+                const variantRow = await trx(table('api::product-variant.product-variant')).where({id: reservation.variant.id}).forUpdate().first();
+                if (!variantRow || Number(variantRow.stock_reserved) < Number(reservation.quantity) || Number(variantRow.stock_on_hand) < Number(reservation.quantity)) throw new errors.ValidationError('Insufficient reserved stock for this order');
+                await variants.update({
+                    documentId: reservation.variant.documentId,
+                    data: {
+                        stockOnHand: Number(variantRow.stock_on_hand) - Number(reservation.quantity),
+                        stockReserved: Number(variantRow.stock_reserved) - Number(reservation.quantity)
+                    }
+                });
+                await reservations.update({
+                    documentId: reservation.documentId,
+                    data: {reservationStatus: 'consumed', consumedAt: new Date().toISOString()}
+                });
+                await strapi.documents('api::inventory-movement.inventory-movement').create({
+                    data: {
+                        movementKey: `sale-${order.documentId}-${reservation.variant.documentId}`,
+                        variant: reservation.variant.documentId,
+                        order: order.documentId,
+                        movementType: 'sale',
+                        quantityChange: -Number(reservation.quantity),
+                        reason: 'Stripe payment approved',
+                        occurredAt: new Date().toISOString()
+                    }
+                });
+            }
+            const paidAt = new Date().toISOString();
+            await payments.update({
+                documentId: payment.documentId,
+                data: {paymentStatus: 'succeeded', stripePaymentIntentId: intentId, paidAt}
+            });
+            await orders.update({
+                documentId: order.documentId,
+                data: {paymentStatus: 'paid', orderStatus: 'confirmed', paidAt}
+            });
+            await strapi.documents('api::payment-event.payment-event').create({
+                data: {
+                    payment: payment.documentId,
+                    provider: 'stripe',
+                    providerEventId: `payment_intent.succeeded:${intentId}`,
+                    eventType: 'payment_intent.succeeded',
+                    processingStatus: 'processed',
+                    attemptCount: 1,
+                    receivedAt: paidAt,
+                    processedAt: paidAt
+                }
+            });
+            return getOrder(user, documentId);
+        });
+    }
+
     return {
         getOrder,
         releaseExpired,
@@ -270,8 +338,8 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
             const [total, rows, summaryRows] = await Promise.all([
                 orders.count({filters}),
                 orders.findMany({
-                filters, sort: ['placedAt:desc', 'id:desc'], start: (page - 1) * pageSize, limit: pageSize,
-                populate: {items: true, payments: true}
+                    filters, sort: ['placedAt:desc', 'id:desc'], start: (page - 1) * pageSize, limit: pageSize,
+                    populate: {items: true, payments: true}
                 }),
                 orders.findMany({fields: ['grandTotal', 'paymentStatus'], limit: 100000})
             ]);
@@ -291,10 +359,10 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
                         quantity: item.quantity, unitPrice: item.unitPrice, lineTotal: item.lineTotal,
                         image: item.imageSnapshot
                     })) ?? [],
-                    payment: order.payments?.find(payment => payment.method === 'bank_transfer') ? {
-                        status: order.payments.find(payment => payment.method === 'bank_transfer')?.paymentStatus,
-                        reference: order.payments.find(payment => payment.method === 'bank_transfer')?.paymentReference,
-                        submittedAt: order.payments.find(payment => payment.method === 'bank_transfer')?.submittedAt
+                    payment: order.payments?.find(payment => payment.method === 'bank_transfer' || payment.method === 'stripe') ? {
+                        status: order.payments.find(payment => payment.method === 'bank_transfer' || payment.method === 'stripe')?.paymentStatus,
+                        reference: order.payments.find(payment => payment.method === 'bank_transfer' || payment.method === 'stripe')?.paymentReference,
+                        submittedAt: order.payments.find(payment => payment.method === 'bank_transfer' || payment.method === 'stripe')?.submittedAt
                     } : null
                 })),
                 meta: {pagination: {page, pageSize, total, pageCount: Math.ceil(total / pageSize)}},
@@ -335,14 +403,25 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
                     const profile = user.profile;
                     const memberOrders = profile?.orders ?? [];
                     return {
-                        id: user.id, username: user.username, email: user.email, confirmed: user.confirmed,
-                        createdAt: user.createdAt, firstName: profile?.firstName ?? '', lastName: profile?.lastName ?? '',
-                        displayName: profile?.displayName ?? '', phone: profile?.phone ?? '',
+                        id: user.id,
+                        username: user.username,
+                        email: user.email,
+                        confirmed: user.confirmed,
+                        createdAt: user.createdAt,
+                        firstName: profile?.firstName ?? '',
+                        lastName: profile?.lastName ?? '',
+                        displayName: profile?.displayName ?? '',
+                        phone: profile?.phone ?? '',
                         orderCount: memberOrders.length,
                         orders: memberOrders.map((order: any) => ({
-                            documentId: order.documentId, orderNumber: order.orderNumber, orderStatus: order.orderStatus,
-                            paymentStatus: order.paymentStatus, placedAt: order.placedAt, grandTotal: order.grandTotal,
-                            currency: order.currency, items: order.items?.map((item: any) => ({
+                            documentId: order.documentId,
+                            orderNumber: order.orderNumber,
+                            orderStatus: order.orderStatus,
+                            paymentStatus: order.paymentStatus,
+                            placedAt: order.placedAt,
+                            grandTotal: order.grandTotal,
+                            currency: order.currency,
+                            items: order.items?.map((item: any) => ({
                                 name: item.productNameSnapshot, sku: item.skuSnapshot, quantity: item.quantity,
                                 unitPrice: item.unitPrice, lineTotal: item.lineTotal, image: item.imageSnapshot
                             })) ?? []
@@ -467,6 +546,7 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
         async createOrder(user: number, raw: unknown, key: unknown) {
             if (typeof key !== 'string' || !/^[a-z0-9-]{16,80}$/i.test(key)) invalid('A valid checkout request key is required');
             const data = record(raw), customer = record(data.customer);
+            const paymentMethod = data.paymentMethod === 'card' ? 'stripe' : 'bank_transfer';
             const firstName = text(customer.firstName, 'first name', 90),
                 lastName = text(customer.lastName, 'last name', 89);
             const email = text(customer.email, 'email', 254);
@@ -479,6 +559,7 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
                 email,
                 shippingAddress,
                 billingAddress,
+                paymentMethod,
                 input
             }));
             const requestKey = `${user}:${key}`;
@@ -570,8 +651,8 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
                 await payments.create({
                     data: {
                         order: order.documentId,
-                        paymentReference: `TRANSFER-${randomUUID()}`,
-                        method: 'bank_transfer',
+                        paymentReference: paymentMethod === 'stripe' ? `STRIPE-${randomUUID()}` : `TRANSFER-${randomUUID()}`,
+                        method: paymentMethod,
                         paymentStatus: 'pending',
                         amount: result.grandTotal,
                         currency: 'THB',
@@ -602,6 +683,56 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
             return getOrder(user, documentId);
         },
 
+        async createPaymentIntent(user: number, documentId: string) {
+            const order = await ownedOrder(user, documentId);
+            const payment = order.payments?.find(row => row.method === 'stripe');
+            if (!payment) throw new errors.ValidationError('Stripe payment not found');
+            if (order.orderStatus !== 'pending_payment' || order.paymentStatus !== 'unpaid' ||
+                !order.expiresAt || Date.parse(String(order.expiresAt)) <= Date.now()) {
+                throw new errors.ValidationError('This order is no longer payable', {code: 'ORDER_NOT_PAYABLE'});
+            }
+            const amount = cents(order.grandTotal);
+            let intent: Stripe.PaymentIntent;
+            if (payment.stripePaymentIntentId) {
+                intent = await stripe.paymentIntents.retrieve(payment.stripePaymentIntentId);
+                if (intent.amount !== amount || intent.currency !== 'thb') {
+                    throw new errors.ValidationError('Payment amount no longer matches the order');
+                }
+            } else {
+                intent = await stripe.paymentIntents.create({
+                    amount,
+                    currency: 'thb',
+                    automatic_payment_methods: {enabled: true},
+                    description: `Order ${order.orderNumber}`,
+                    receipt_email: String(order.customerEmail),
+                    metadata: {orderDocumentId: order.documentId, orderNumber: String(order.orderNumber)}
+                }, {idempotencyKey: `payment-intent-${payment.documentId}`});
+                await payments.update({documentId: payment.documentId, data: {stripePaymentIntentId: intent.id}});
+            }
+            if (!intent.client_secret) throw new errors.ValidationError('Stripe did not return a client secret');
+            return {
+                clientSecret: intent.client_secret,
+                paymentIntentId: intent.id,
+                amount: String(order.grandTotal),
+                currency: String(order.currency)
+            };
+        },
+
+        async confirmPayment(user: number, documentId: string, raw: unknown) {
+            const data = record(raw);
+            const paymentIntentId = text(data.paymentIntentId, 'payment intent', 255);
+            const order = await ownedOrder(user, documentId);
+            const payment = order.payments?.find(row => row.method === 'stripe');
+            if (!payment || payment.stripePaymentIntentId !== paymentIntentId) {
+                throw new errors.ValidationError('Payment intent does not belong to this order');
+            }
+            const intent = await stripe.paymentIntents.retrieve(paymentIntentId);
+            if (intent.metadata?.orderDocumentId !== order.documentId || intent.amount !== cents(order.grandTotal) ||
+                intent.currency !== 'thb') throw new errors.ValidationError('Payment verification failed');
+            if (intent.status !== 'succeeded') throw new errors.ValidationError('Payment has not completed', {code: 'PAYMENT_INCOMPLETE'});
+            return completeStripePayment(order.documentId, payment.documentId, intent.id, user);
+        },
+
         async submitReceipt(user: number, documentId: string, file: unknown) {
             // Check ownership before reading, decoding or retaining an uploaded receipt.
             const initialOrder = await ownedOrder(user, documentId);
@@ -627,7 +758,7 @@ export default ({strapi}: { strapi: Core.Strapi }) => {
                 await strapi.db.transaction(async ({trx}) => {
                     await trx(table('api::order.order')).where({id: initialOrder.id}).forUpdate().first();
                     const order = await ownedOrder(user, documentId);
-                    const payment = order.payments?.find(row => row.method === 'bank_transfer');
+                    const payment = order.payments?.find(row => row.method != null && ['bank_transfer', 'stripe'].includes(row.method));
                     if (!payment) invalid('Transfer payment not found');
                     if (order.paymentStatus === 'pending_review' && payment.slipSha256 === fingerprint) return;
                     if (order.orderStatus !== 'pending_payment' || order.paymentStatus !== 'unpaid' || !order.expiresAt || Date.parse(String(order.expiresAt)) <= Date.now()) invalid('This order cannot accept a receipt. Refresh the order status.', 'ORDER_NOT_PAYABLE');
